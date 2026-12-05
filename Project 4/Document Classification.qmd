@@ -12,3 +12,23 @@ I will train a classifier predicting whether the email is spam or ham based on t
 In the training set alone, I will remove punctuation, digits, stopwords, extremely rare words and form the document-term matrix. The test set will be encoded according to the training vocabulary. Naive Bayes will be the first classifier; the logistic regression can be used for comparisons as an alternative.
 
 The performance will be measured in terms of the confusion matrix and precision, recall, and F1 metrics on the test set with false positives treated as more costly errors. I will analyze the top predictors and a couple of misclassification cases. Also, I will try to predict some unseen emails, including my spam emails.
+
+## Code Base
+
+```{r}
+library(tidyverse)
+library(quanteda)
+library(quanteda.textmodels)
+library(rsample)
+
+url <- "https://raw.githubusercontent.com/thehananbhat/spam-vs-ham/refs/heads/main/spam_ham_dataset.csv"
+
+emails <- read_csv(url, show_col_types = FALSE) |>
+  select(label, text) |>
+  mutate(label = factor(label, levels = c("ham", "spam"))) |>
+  distinct(text, .keep_all = TRUE)
+
+emails
+```
+
+The dataset has a label and the full text of each email. I dropped the index column and the redundant numeric label, and removed duplicate messages so identical emails cannot land in both the training and test sets.
