@@ -16,7 +16,7 @@ execute:
 
 This week's reading, Neo4j's *5 Graph Data Science Basics Everyone Should Know*, frames graph data science around a few big questions: **what's the best route, what's important, what's unusual, and what should I recommend?** This document takes those questions past the concept level. It models a simplified Manhattan subway network as a graph in R and answers each one with a single function from `igraph`.
 
-The network is simplified on purpose. It covers express stops on the 4/5, 2/3, A/C, N/Q, L, 7 and 42 St Shuttle, and transfer complexes such as Times Sq and Union Sq are merged into one node.
+The network is simplified. It covers express stops on the 4/5, 2/3, A/C, N/Q, L, 7 and 42 St Shuttle, and transfer complexes such as Times Sq and Union Sq are merged into one node.
 
 ## Setup
 
@@ -55,7 +55,7 @@ plot(subway, layout = lay,
      main = "Manhattan subway graph")
 ```
 
-## 3. What's the optimal route? (Pathfinding)
+## 3. What's the optimal route?
 
 ```{r}
 route <- shortest_paths(subway, from = "125 St (Lex)", to = "14 St-8 Av", output = "both")
@@ -66,7 +66,7 @@ data.frame(
 )
 ```
 
-## 4. What's most important? (Centrality)
+## 4. Centrality
 
 Betweenness measures how often a station sits on the shortest path between other pairs of stations. Normalized, it's roughly the share of all shortest trips that pass through it.
 
@@ -94,7 +94,7 @@ plot(subway, layout = lay,
      main = "Circle size = betweenness; orange = shortest route")
 ```
 
-## 5. What-if: Union Sq closes
+## 5. What-if Scenario: Union Sq closes
 
 Deleting a node is one line, which makes graphs a natural fit for disruption and resilience analysis.
 
@@ -102,14 +102,11 @@ Deleting a node is one line, which makes graphs a natural fit for disruption and
 closed <- delete_vertices(subway, "Union Sq")
 
 reroute <- shortest_paths(closed, "125 St (Lex)", "14 St-8 Av")
-cat(paste(names(reroute$vpath[[1]]), collapse = " -> "), "\n")
+cat(paste(names(reroute$vpath[[1]]), collapse = " - "), "\n")
 cat("Stops:", length(reroute$vpath[[1]]) - 1, "\n")
 
-btw_closed <- betweenness(closed, normalized = TRUE)
 round(btw_closed["Times Sq"], 2)
 ```
-
-In this simplified graph, 3 Av, 1 Av and Canal St (Bway) are cut off. In the real system those lines continue into Brooklyn. The trip still takes 6 stops, but Times Sq absorbs the rerouted load.
 
 ## 6. The same model in a graph database (Neo4j / Cypher)
 
@@ -117,6 +114,4 @@ Show Neo4j window.
 
 ## Conclusions
 
-- A graph needs only an edge list, and the structure answers questions that are awkward in tables: multi-hop paths, importance, clusters and similarity.
-- In this network, **Times Sq and Union Sq** carry the most shortest trips (betweenness of about 0.44 and 0.43).
-- Removing one hub shifts load onto another: closing Union Sq raises Times Sq's betweenness from about 0.44 to 0.55.
+A graph needs only an edge list, and the structure answers questions that are awkward in tables: multi-hop paths, importance, clusters and similarity. In this network, Times Sq and Union Sq carry the most trips that are shortest (betweenness of about 0.44 and 0.43). Removing one hub shifts load onto another: closing Union Sq raises Times Sq's betweenness from about 0.44 to 0.55.
