@@ -32,3 +32,119 @@ emails
 ```
 
 The dataset has a label and the full text of each email. I dropped the index column and the redundant numeric label, and removed duplicate messages so identical emails cannot land in both the training and test sets.
+
+```{r}
+split <- initial_split(emails, prop = 0.8, strata = label)
+train <- training(split)
+test  <- testing(split)
+
+bind_rows(train = count(train, label), test = count(test, label), .id = "set")
+```
+
+```{r}
+make_dfm <- function(x) {
+  x |>
+    tokens(remove_punct = TRUE, remove_numbers = TRUE) |>
+    tokens_tolower() |>
+    tokens_remove(stopwords("en")) |>
+    dfm()
+}
+
+dfm_train <- make_dfm(train$text) |> dfm_trim(min_termfreq = 5)
+dfm_test  <- make_dfm(test$text) |> dfm_match(featnames(dfm_train))
+
+dim(dfm_train)
+```
+
+```{r}
+dim(dfm_test)
+```
+
+```{r}
+nb <- textmodel_nb(dfm_train, train$label)
+summary(nb)
+```
+
+```{r}
+pred <- predict(nb, newdata = dfm_test)
+cm <- table(Predicted = factor(pred, levels = c("ham", "spam")),
+            Actual = test$label)
+cm
+```
+
+```{r}
+tp <- cm["spam", "spam"]; fp <- cm["spam", "ham"]
+fn <- cm["ham", "spam"];  tn <- cm["ham", "ham"]
+```
+
+```{r}
+metrics <- tibble(
+  accuracy  = (tp + tn) / sum(cm),
+  precision = tp / (tp + fp),
+  recall    = tp / (tp + fn),
+  f1        = 2 * precision * recall / (precision + recall)
+)
+metrics
+```
+
+False positives, where a legitimate email gets flagged as spam, are the worse mistake, since a missed real message costs more than a spam email in the inbox. That makes precision the metric I care most about.\
+
+```{r}
+log_ratio <- log(nb$param["spam", ] / nb$param["ham", ])
+
+word_scores <- tibble(word = names(log_ratio), score = as.numeric(log_ratio)) |>
+  mutate(class = if_else(score > 0, "spam", "ham"))
+
+word_scores |>
+  group_by(class) |>
+  slice_max(abs(score), n = 10) |>
+  ggplot(aes(abs(score), reorder(word, abs(score)))) +
+  geom_col() +
+  facet_wrap(~ class, scales = "free_y") +
+  labs(x = "What Words Best Represent the Class", y = NULL,
+       title = "Top 10 words")
+```
+
+```{r}
+test |>
+  mutate(predicted = pred) |>
+  filter(predicted != label) |>
+  mutate(snippet = str_trunc(str_squish(text), 200)) |>
+  select(label, predicted, snippet) |>
+  slice_head(n = 8)
+```
+
+```{r}
+new_emails <- tribble(
+  ~true_label, ~text,
+  "spam", "We've blocked your account! 🚫 Your photos and videos will be deleted on 12-06-2026 ⚠️ Renew your subscription for free now!",
+  "spam", "The Portable Heater That Cuts Your Power Bill by 30%!",
+  "ham",  "Hey Daanish, your Children' Haircut 10... with Juan is coming up in 23 hours and 55 minutes.",
+  "ham",  "Dear Daanish,
+
+Just a friendly reminder that a task assigned you 30-Day Onboarding Survey as a part of your onboarding is due in 3 days. You can check the details of this task by clicking here.
+
+If you have further questions, please contact your Onboarding co-ordinator, Julia Plistyef.
+
+Thank you"
+)
+
+dfm_new <- make_dfm(new_emails$text) |> dfm_match(featnames(dfm_train))
+head(dfm_new)
+```
+
+```{r}
+new_emails |>
+  mutate(predicted = predict(nb, newdata = dfm_new),
+         spam_prob = predict(nb, newdata = dfm_new, type = "probability")[, "spam"])
+```
+
+## Conclusion
+
+The Naive Bayes model worked well on the 1,000 test emails. Accuracy was 97.4%, precision 0.935, recall 0.980, and F1 0.957. It caught 287 of the 293 spam messages and missed 6, but it also flagged 20 real emails as spam. Those 20 are the errors I care about most, since losing a real email is worse than seeing a spam one.
+
+Looking at the misclassified emails, most of the false positives were short messages or ones that read like marketing, such as a store savings certificate, a registration welcome email, and a "christmas tree farm pictures" subject line. The two missed spam emails were a sildenafil ad and an ordinary-looking "re: clement hassan" message.
+
+On my own emails, the model got 3 of 4 right. It correctly flagged the account-blocked scam and the heater ad, though the heater ad only barely cleared the threshold at 0.535. It also correctly passed the onboarding reminder. The miss was my haircut appointment reminder, which it called spam at 0.917, so it made the same kind of error as the false positives above. My guess is that the training data is old, and the ham is mostly Enron business email, so a short modern message has few words the model recognizes.
+
+If I kept working on this, I would set the class priors to match the actual ham/spam split, since the model currently assumes 50/50 even though ham is about 70% of the data.
