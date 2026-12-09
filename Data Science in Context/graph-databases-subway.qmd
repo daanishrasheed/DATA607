@@ -14,9 +14,7 @@ execute:
 
 ## Introduction
 
-This week's reading, Neo4j's *5 Graph Data Science Basics Everyone Should Know*, frames graph data science around a few big questions: **what's the best route, what's important, what's unusual, and what should I recommend?** This document takes those questions past the concept level. It models a simplified Manhattan subway network as a graph in R and answers each one with a single function from `igraph`.
-
-The network is simplified. It covers express stops on the 4/5, 2/3, A/C, N/Q, L, 7 and 42 St Shuttle, and transfer complexes such as Times Sq and Union Sq are merged into one node.
+This week's reading, Neo4j's *5* Graph Data Science Basics Everyone Should Know, frames graph data science around a few big questions: what's the best route, what's important, what's unusual, and what should I recommend? This document takes those questions past the concept level. It models a simplified Manhattan subway network as a graph in R and answers each one with a single function from `igraph`.
 
 ## Setup
 
@@ -75,7 +73,6 @@ btw <- betweenness(subway, normalized = TRUE)
 centrality <- data.frame(
   station = names(btw),
   betweenness = round(btw, 2),
-  degree = degree(subway)[names(btw)],
   row.names = NULL
 )
 head(centrality[order(-centrality$betweenness),])
@@ -90,8 +87,7 @@ plot(subway, layout = lay,
      vertex.color = ifelse(V(subway)$name %in% names(route$vpath[[1]]),
                            "#C2561A", "#3b9ee9"),
      vertex.frame.color = NA, vertex.label.cex = 2,
-     edge.color = ifelse(E(subway) %in% path_edges, "#C2561A", "#B9BCC4"),
-     main = "Circle size = betweenness; orange = shortest route")
+     edge.color = ifelse(E(subway) %in% path_edges, "#C2561A", "#B9BCC4"))
 ```
 
 ## 5. What-if Scenario: Union Sq closes
@@ -102,9 +98,9 @@ Deleting a node is one line, which makes graphs a natural fit for disruption and
 closed <- delete_vertices(subway, "Union Sq")
 
 reroute <- shortest_paths(closed, "125 St (Lex)", "14 St-8 Av")
-cat(paste(names(reroute$vpath[[1]]), collapse = " - "), "\n")
 cat("Stops:", length(reroute$vpath[[1]]) - 1, "\n")
 
+btw_closed <- betweenness(closed, normalized = TRUE)
 round(btw_closed["Times Sq"], 2)
 ```
 
