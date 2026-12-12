@@ -1,0 +1,123 @@
+---
+title: "Final Project"
+author: "Daanish Rasheed"
+format: html
+editor: visual
+params:
+  refresh: false
+---
+
+## Introduction
+
+When it rains, snows or gets extremely hot, do New Yorkers stop taking the subway, and if so, who stops? I work at NYC Transit, where ridership forecasts drive crowding estimates and service planning. Weather is one of the few day-to-day shocks that is known a few days in advance, so knowing how much it moves ridership, and where, is directly useful. This project measures how daily weather affected subway ridership from January 2024 through December 2024, citywide, by borough, and by fare payment method (OMNY vs. MetroCard). Specifically, it asks: after accounting for day of week, holidays, and seasonal and long-run trends, how much do rain, snow, heat and freezing temperatures change daily subway ridership, and does the effect differ by borough or by payment method?
+
+## Code Base
+
+```{r}
+library(tidyverse)
+library(httr2)
+library(jsonlite)
+library(glue)
+library(DBI)
+library(broom)
+library(sandwich)
+library(lmtest)
+library(knitr)
+
+start_date <- as_date("2024-01-01")
+end_date   <- as_date("2025-12-31")
+
+github_data <- "https://raw.githubusercontent.com/daanishrasheed/DATA607/main/Final%20Project/data/"
+local_data  <- "data"
+
+# Chart styling: recessive grid, thin marks, text in neutral inks
+ink_1 <- "#191919"; ink_2 <- "#666666"
+col_blue <- "#257de0"; col_orange <- "#f47230"
+
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(
+      text = element_text(color = ink_1),
+      axis.text = element_text(color = ink_2),
+      plot.subtitle = element_text(color = ink_2),
+      plot.caption = element_text(color = ink_2, hjust = 0),
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(color = "#e6e6e6", linewidth = 0.3),
+      legend.position = "top",
+      legend.justification = "left",
+      plot.title.position = "plot"
+    )
+)
+
+fmt_pct <- function(x, digits = 1) {
+  sprintf(paste0("%+.", digits, "f%%"), x) |> str_replace("^-", "−")
+}
+```
+
+Each source has a fetch function. The fetch functions only run when `params$refresh` is `TRUE`. Otherwise the cached CSVs are read from GitHub.
+
+The hourly dataset has hundreds of millions of rows, so rather than downloading it I use SoQL (Socrata's SQL-like query language) to aggregate on the server: daily totals by borough and payment method, subway only. To stay under the API's timeout, the query runs one month at a time.
+
+```{r}
+fetch_mta_month <- function(month_start) {
+  dataset_id <- if (year(month_start) <= 2024) "wujg-7c2s" else "5wq4-mkjj"
+  month_end  <- month_start %m+% months(1)
+  
+  req <- request(glue("https://data.ny.gov/resource/{dataset_id}.json")) |>
+    req_url_query(
+      `$select` = "date_trunc_ymd(transit_timestamp) AS day, borough, payment_method, sum(ridership) AS ridership",
+      `$where`  = glue("transit_mode = 'subway' AND transit_timestamp >= '{month_start}T00:00:00' AND transit_timestamp < '{month_end}T00:00:00'"),
+      `$group`  = "date_trunc_ymd(transit_timestamp), borough, payment_method",
+      `$limit`  = 50000
+    ) |>
+    req_timeout(300) |>
+    req_retry(max_tries = 4, backoff = ~ 10)
+  
+  token <- Sys.getenv("SOCRATA_APP_TOKEN")
+  if (nzchar(token)) req <- req |> req_headers(`X-App-Token` = token)
+  
+  # SODA returns every JSON field as a string; types are fixed in the tidying step
+  req |>
+    req_perform() |>
+    resp_body_json(simplifyVector = TRUE) |>
+    as_tibble()
+}
+
+if (params$refresh) {
+  dir.create(local_data, showWarnings = FALSE)
+  month_starts <- seq(start_date, floor_date(end_date, "month"), by = "month")
+  mta_raw <- map(month_starts, \(m) {
+    message("MTA: ", m)
+    fetch_mta_month(m)
+  }) |> list_rbind()
+  write_csv(mta_raw, file.path(local_data, "mta_daily_raw.csv"))   # cached copy for GitHub
+} else {
+  mta_raw <- read_csv(paste0(github_data, "mta_daily_raw.csv"),
+                      col_types = cols(.default = col_character()))
+}
+
+glimpse(mta_raw)
+```
+
+Daily weather for Central Park comes as a **CSV file** from NOAA's National Centers for Environmental Information (NCEI).
+
+```{r}
+noaa_csv_url <- paste0(
+  "https://www.ncei.noaa.gov/access/services/data/v1",
+  "?dataset=daily-summaries&stations=USW00094728",
+  "&startDate=", start_date, "&endDate=", end_date,
+  "&dataTypes=TMAX,TMIN,PRCP,SNOW&units=standard&format=csv"
+)
+
+if (params$refresh) {
+  download.file(noaa_csv_url, file.path(local_data, "noaa_central_park.csv"), mode = "wb")
+}
+
+noaa_source <- if (params$refresh) file.path(local_data, "noaa_central_park.csv") else paste0(github_data, "noaa_central_park.csv")
+
+noaa_raw <- read_csv(noaa_source,
+                     col_types = cols(DATE = col_character(), STATION = col_character(),
+                                      .default = col_double()))
+
+head(noaa_raw)
+```
