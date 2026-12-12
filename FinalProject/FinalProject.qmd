@@ -27,7 +27,7 @@ library(knitr)
 start_date <- as_date("2024-01-01")
 end_date   <- as_date("2025-12-31")
 
-github_data <- "https://raw.githubusercontent.com/daanishrasheed/DATA607/main/Final%20Project/data/"
+github_data <- "https://raw.githubusercontent.com/daanishrasheed/DATA607/main/FinalProject/data/"
 local_data  <- "data"
 
 # Chart styling: recessive grid, thin marks, text in neutral inks
@@ -53,6 +53,8 @@ fmt_pct <- function(x, digits = 1) {
   sprintf(paste0("%+.", digits, "f%%"), x) |> str_replace("^-", "−")
 }
 ```
+
+### Acquiring the Data
 
 Each source has a fetch function. The fetch functions only run when `params$refresh` is `TRUE`. Otherwise the cached CSVs are read from GitHub.
 
@@ -96,7 +98,7 @@ if (params$refresh) {
                       col_types = cols(.default = col_character()))
 }
 
-glimpse(mta_raw)
+head(mta_raw)
 ```
 
 Daily weather for Central Park comes as a **CSV file** from NOAA's National Centers for Environmental Information (NCEI).
@@ -120,4 +122,137 @@ noaa_raw <- read_csv(noaa_source,
                                       .default = col_double()))
 
 head(noaa_raw)
+```
+
+```{r}
+fetch_holidays <- function(yr) {
+  request(glue("https://date.nager.at/api/v3/PublicHolidays/{yr}/US")) |>
+    req_retry(max_tries = 3) |>
+    req_perform() |>
+    resp_body_json(simplifyVector = TRUE) |>
+    as_tibble() |>
+    select(date, name, global)
+}
+
+holidays_raw <- map(year(start_date):year(end_date), fetch_holidays) |> list_rbind()
+head(holidays_raw)
+```
+
+### Cleaning the data
+
+The SoQL timestamps come back as floating datetimes (`2023-01-01T00:00:00.000`), so I keep the date part. Borough labels are standardized, and anything outside the four subway boroughs is dropped (Staten Island has no subway).
+
+```{r}
+ridership_daily <- mta_raw |>
+  transmute(
+    date = as_date(str_sub(day, 1, 10)),
+    borough = str_to_title(str_trim(borough)),
+    payment_method = case_match(str_to_lower(payment_method),
+                                "omny" ~ "OMNY", "metrocard" ~ "MetroCard",
+                                .default = payment_method),
+    ridership      = as.numeric(ridership)
+  ) |>
+  filter(borough %in% c("Manhattan", "Brooklyn", "Queens", "Bronx"),
+         between(date, start_date, end_date)) |>
+  group_by(date, borough, payment_method) |>
+  summarise(ridership = sum(ridership), .groups = "drop")
+
+ridership_daily |> count(borough, payment_method) |> kable()
+```
+
+The NOAA file's column names are lowercased and its text dates converted to Date. A missing snowfall reading on a warm day means no snow, so it's set to 0; a day missing temperature or precipitation is left NA and dropped later. To check data quality, the file is reshaped from wide to long so missing values can be counted per variable in one step.
+
+```{r}
+weather_daily <- noaa_raw |>
+  rename_with(str_to_lower) |>
+  transmute(date = as_date(date), tmax, tmin, prcp, snow = coalesce(snow, 0)) |>
+  arrange(date)
+
+# Wide -> long to summarise every weather variable at once
+weather_daily |>
+  pivot_longer(-date, names_to = "variable", values_to = "value") |>
+  group_by(variable) |>
+  summarise(days = n(), missing = sum(is.na(value)),
+            min = min(value, na.rm = TRUE), median = median(value, na.rm = TRUE),
+            max = max(value, na.rm = TRUE)) |>
+  kable(caption = "NOAA Central Park daily weather, 2023\u20132025", digits = 2)
+```
+
+Only nationwide (global=true) holidays are kept.
+
+```{r}
+holidays <- holidays_raw |>
+  filter(global) |>
+  transmute(date = as_date(date), holiday_name = name) |>
+  distinct(date, .keep_all = TRUE)
+```
+
+The three tidy tables are written to a relational database and joined in SQL.
+
+```{r}
+con <- if (nzchar(Sys.getenv("PGHOST"))) {
+  dbConnect(RPostgres::Postgres())      # reads PGHOST, PGDATABASE, PGUSER, ... from the environment
+} else {
+  dbConnect(RSQLite::SQLite(), ":memory:")
+}
+
+dbWriteTable(con, "ridership_daily", mutate(ridership_daily, date = as.character(date)), overwrite = TRUE)
+dbWriteTable(con, "weather_daily", mutate(weather_daily, date = as.character(date)), overwrite = TRUE)
+dbWriteTable(con, "holidays", mutate(holidays, date = as.character(date)), overwrite = TRUE)
+
+analysis_sql <- "
+  SELECT r.date, r.borough, r.payment_method, r.ridership,
+         w.tmax, w.tmin, w.prcp, w.snow,
+         CASE WHEN h.date IS NULL THEN 0 ELSE 1 END AS holiday
+  FROM ridership_daily r
+  JOIN weather_daily w ON r.date = w.date
+  LEFT JOIN holidays h ON r.date = h.date
+  ORDER BY r.date, r.borough, r.payment_method
+"
+analysis_raw <- dbGetQuery(con, analysis_sql) |> as_tibble()
+dbDisconnect(con)
+
+head(analysis_raw)
+```
+
+Weather is grouped into categories that are easy to interpret. Each day falls into exactly one precipitation category (snow takes priority) and one temperature category. Calendar controls are day of week, holiday, and year-month. The year-month term absorbs seasonality, the ongoing post-pandemic ridership recovery, and the steady shift from MetroCard to OMNY.
+
+```{r}
+add_features <- function(df) {
+  df |>
+    mutate(
+      date = as_date(date),
+      precip_cat = case_when(
+        snow >= 1   ~ "Snow (1 in+)",
+        prcp >= 0.5 ~ "Heavy rain (0.5 in+)",
+        prcp >= 0.1 ~ "Rain (0.1–0.5 in)",
+        TRUE        ~ "Dry (<0.1 in)"
+      ) |> factor(levels = c("Dry (<0.1 in)", "Rain (0.1–0.5 in)",
+                             "Heavy rain (0.5 in+)", "Snow (1 in+)")),
+      temp_cat = case_when(
+        tmax >= 90 ~ "Hot (90°F+)",
+        tmax <= 32 ~ "Freezing (≤32°F)",
+        TRUE       ~ "Mild"
+      ) |> factor(levels = c("Mild", "Hot (90°F+)", "Freezing (≤32°F)")),
+      dow     = wday(date, label = TRUE, week_start = 1) |> factor(ordered = FALSE),
+      holiday = holiday == 1,
+      ym      = factor(floor_date(date, "month"))
+    ) |>
+    filter(!is.na(tmax), !is.na(prcp))
+}
+
+analysis <- add_features(analysis_raw)
+
+# Citywide daily totals
+city <- analysis |>
+  group_by(date, tmax, tmin, prcp, snow, holiday) |>
+  summarise(ridership = sum(ridership), .groups = "drop") |>
+  add_features()
+
+city |> count(precip_cat, temp_cat) |>
+  pivot_wider(names_from = temp_cat, values_from = n, values_fill = 0)
+```
+
+```{r}
+
 ```
