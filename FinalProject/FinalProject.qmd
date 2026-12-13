@@ -313,7 +313,7 @@ plot_effects <- function(fx, title, subtitle = NULL) {
 }
 ```
 
-```{r model-city}
+```{r}
 #| fig-width: 8
 #| fig-height: 4
 city_fx <- fit_weather(city)
@@ -326,6 +326,21 @@ city_fx |>
             `95% CI` = glue("[{round(conf.low, 1)}, {round(conf.high, 1)}]"),
             `p-value` = signif(p.value, 2)) |>
   kable(caption = "Citywide model: weather and holiday effects")
+```
+
+```{r}
+city_fit <- lm(log(ridership) ~ precip_cat + temp_cat + dow + holiday + ym, data = city)
+city_nw  <- coeftest(city_fit, vcov. = NeweyWest(city_fit, lag = 7, prewhite = FALSE))
+
+holiday_row <- tidy(city_nw, conf.int = TRUE) |> filter(term == "holidayTRUE")
+
+# Step by step: log-scale coefficient -> percent change
+tibble(
+  step  = c("% change"),
+  value = c(100 * (exp(holiday_row$estimate) - 1))
+) |>
+  kable(digits = 3, caption = "How the holiday effect is calculated")
+
 ```
 
 The same model is fit separately for each borough.
