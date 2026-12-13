@@ -1,0 +1,10 @@
+name: Publish Document
+title:
+username:
+account: rpubs
+server: rpubs.com
+hostUrl: rpubs.com
+appId: https://api.rpubs.com/api/v1/document/1482536/35562fae134348b9838101eddde46606
+bundleId: https://api.rpubs.com/api/v1/document/1482536/35562fae134348b9838101eddde46606
+url: http://rpubs.com/drasheed/1482536
+version: 1

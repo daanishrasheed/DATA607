@@ -404,8 +404,6 @@ payment_fx |>
   kable(caption = "% change in ridership by payment method")
 ```
 
-## Conclusions
-
 ```{r key-numbers}
 payment_fx |>
   filter(term != "Federal holiday") |>
@@ -413,6 +411,8 @@ payment_fx |>
   pivot_wider(names_from = payment_method, values_from = pct)
 
 ```
+
+## Conclusion
 
 After controlling for day of week, holidays and month, the estimated citywide changes relative to a dry, mild day are:
 
