@@ -30,25 +30,6 @@ end_date   <- as_date("2025-12-31")
 github_data <- "https://raw.githubusercontent.com/daanishrasheed/DATA607/main/FinalProject/data/"
 local_data  <- "data"
 
-# Chart styling: recessive grid, thin marks, text in neutral inks
-ink_1 <- "#191919"; ink_2 <- "#666666"
-col_blue <- "#257de0"; col_orange <- "#f47230"
-
-theme_set(
-  theme_minimal(base_size = 12) +
-    theme(
-      text = element_text(color = ink_1),
-      axis.text = element_text(color = ink_2),
-      plot.subtitle = element_text(color = ink_2),
-      plot.caption = element_text(color = ink_2, hjust = 0),
-      panel.grid.minor = element_blank(),
-      panel.grid.major = element_line(color = "#e6e6e6", linewidth = 0.3),
-      legend.position = "top",
-      legend.justification = "left",
-      plot.title.position = "plot"
-    )
-)
-
 fmt_pct <- function(x, digits = 1) {
   sprintf(paste0("%+.", digits, "f%%"), x) |> str_replace("^-", "−")
 }
@@ -78,7 +59,6 @@ fetch_mta_month <- function(month_start) {
   token <- Sys.getenv("SOCRATA_APP_TOKEN")
   if (nzchar(token)) req <- req |> req_headers(`X-App-Token` = token)
   
-  # SODA returns every JSON field as a string; types are fixed in the tidying step
   req |>
     req_perform() |>
     resp_body_json(simplifyVector = TRUE) |>
@@ -92,7 +72,7 @@ if (params$refresh) {
     message("MTA: ", m)
     fetch_mta_month(m)
   }) |> list_rbind()
-  write_csv(mta_raw, file.path(local_data, "mta_daily_raw.csv"))   # cached copy for GitHub
+  write_csv(mta_raw, file.path(local_data, "mta_daily_raw.csv"))
 } else {
   mta_raw <- read_csv(paste0(github_data, "mta_daily_raw.csv"),
                       col_types = cols(.default = col_character()))
@@ -168,7 +148,6 @@ weather_daily <- noaa_raw |>
   transmute(date = as_date(date), tmax, tmin, prcp, snow = coalesce(snow, 0)) |>
   arrange(date)
 
-# Wide -> long to summarise every weather variable at once
 weather_daily |>
   pivot_longer(-date, names_to = "variable", values_to = "value") |>
   group_by(variable) |>
@@ -254,5 +233,188 @@ city |> count(precip_cat, temp_cat) |>
 ```
 
 ```{r}
+ggplot(city, aes(date, ridership / 1e6)) +
+  geom_line() +
+  labs(title = "Citywide daily subway ridership, 2024 and 2025",
+       subtitle = "The weekly cycle, holidays, and the long recovery trend dominate; weather sits on top of these",
+       x = NULL, y = "Daily entries (millions)")
+```
+
+```{r}
+city |>
+  filter(!holiday) |>
+  ggplot(aes(dow, ridership / 1e6)) +
+  geom_boxplot() +
+  labs(title = "Ridership by day of week (non-holidays)",
+       x = NULL, y = "Daily entries (millions)")
+```
+
+```{r}
+omny_share <- ridership_daily |>
+  group_by(date, payment_method) |>
+  summarise(ridership = sum(ridership), .groups = "drop") |>
+  pivot_wider(names_from = payment_method, values_from = ridership) |>
+  mutate(omny_share = OMNY / (OMNY + MetroCard))
+
+ggplot(omny_share, aes(date, omny_share)) +
+  geom_line() +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  labs(title = "OMNY share of daily subway entries",
+       x = NULL, y = "OMNY share")
+```
+
+```{r}
+raw_compare <- city |>
+  filter(!holiday, !dow %in% c("Sat", "Sun")) |>
+  group_by(precip_cat) |>
+  summarise(median_riders = median(ridership), days = n(), .groups = "drop")
+
+ggplot(raw_compare, aes(median_riders / 1e6, fct_rev(precip_cat))) +
+  geom_col() +
+  geom_text(aes(label = glue("{round(median_riders / 1e6, 2)}M  (n = {days})")),
+            hjust = -0.1, size = 3.5) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.25))) +
+  labs(title = "Median weekday ridership by precipitation (unadjusted)",
+       x = "Median daily entries (millions)", y = NULL)
+```
+
+### Modeling
+
+Ridership is modeled on the log scale, so each coefficient converts to a percent change relative to a dry, mild, non-holiday day in the same month and on the same day of week:
+
+log(ridership) = weather + day of week + holiday + year-month
+
+Daily ridership residuals are serially correlated (one unusual week affects neighboring days), which makes ordinary standard errors too optimistic. I use Newey–West (HAC) standard errors from the `sandwich` package with a 7-day lag.
+
+```{r model-fn}
+clean_term <- function(term) {
+  term |>
+    str_remove("^precip_cat|^temp_cat") |>
+    str_replace("^holidayTRUE$", "Federal holiday")
+}
+
+fit_weather <- function(df) {
+  fit <- lm(log(ridership) ~ precip_cat + temp_cat + dow + holiday + ym, data = df)
+  coeftest(fit, vcov. = NeweyWest(fit, lag = 7, prewhite = FALSE)) |>
+    tidy(conf.int = TRUE) |>
+    filter(str_detect(term, "^precip_cat|^temp_cat|^holiday")) |>
+    mutate(across(c(estimate, conf.low, conf.high), \(b) 100 * (exp(b) - 1)),
+           term = clean_term(term))
+}
+
+plot_effects <- function(fx, title, subtitle = NULL) {
+  ggplot(fx, aes(estimate, fct_rev(fct_inorder(term)))) +
+    geom_vline(xintercept = 0, linewidth = 0.3) +
+    geom_errorbar(aes(xmin = conf.low, xmax = conf.high),
+                   width = 0, linewidth = 0.6) +
+    geom_point(size = 2.5) +
+    labs(title = title, subtitle = subtitle,
+         x = "% change in daily ridership vs. a dry, mild, non-holiday day (95% CI)", y = NULL)
+}
+```
+
+```{r model-city}
+#| fig-width: 8
+#| fig-height: 4
+city_fx <- fit_weather(city)
+
+plot_effects(city_fx, "Estimated weather effects on citywide subway ridership",
+             "Controls: day of week, federal holidays, year-month; Newey–West standard errors")
+
+city_fx |>
+  transmute(Term = term, `% change` = round(estimate, 1),
+            `95% CI` = glue("[{round(conf.low, 1)}, {round(conf.high, 1)}]"),
+            `p-value` = signif(p.value, 2)) |>
+  kable(caption = "Citywide model: weather and holiday effects")
+```
+
+The same model is fit separately for each borough.
+
+```{r model-borough}
+#| fig-width: 9
+#| fig-height: 6
+borough_fx <- analysis |>
+  group_by(borough, date, tmax, tmin, prcp, snow, holiday) |>
+  summarise(ridership = sum(ridership), .groups = "drop") |>
+  add_features() |>
+  group_by(borough) |>
+  group_modify(\(df, key) fit_weather(df)) |>
+  ungroup()
+
+borough_fx |>
+  filter(term != "Federal holiday") |>
+  ggplot(aes(estimate, fct_rev(fct_inorder(term)))) +
+  geom_vline(xintercept = 0) +
+  geom_errorbar(aes(xmin = conf.low, xmax = conf.high)) +
+  geom_point(size = 2.2) +
+  facet_wrap(~ borough, ncol = 2) +
+  labs(title = "Weather effects by borough",
+       x = "% change in daily ridership (95% CI)", y = NULL)
+
+borough_fx |>
+  filter(term != "Federal holiday") |>
+  transmute(borough, term, pct = round(estimate, 1)) |>
+  pivot_wider(names_from = borough, values_from = pct) |>
+  kable(caption = "% change in ridership by borough")
+```
+
+OMNY and MetroCard riders may react differently to weather. One hypothesis: riders on unlimited MetroCards have already paid for the month, so a rainy-day trip costs them nothing extra. OMNY's fare capping complicates this, so it's treated here as an open question. The year-month control matters a lot in this section because OMNY's share grew throughout the period.
+
+```{r model-payment}
+#| fig-width: 8
+#| fig-height: 4.5
+payment_fx <- analysis |>
+  group_by(payment_method, date, tmax, tmin, prcp, snow, holiday) |>
+  summarise(ridership = sum(ridership), .groups = "drop") |>
+  add_features() |>
+  group_by(payment_method) |>
+  group_modify(\(df, key) fit_weather(df)) |>
+  ungroup() |>
+  mutate(payment_method = factor(payment_method, levels = c("OMNY", "MetroCard")))
+
+payment_fx |>
+  filter(term != "Federal holiday") |>
+  ggplot(aes(estimate, fct_rev(fct_inorder(term)), color = payment_method)) +
+  geom_vline(xintercept = 0) +
+  geom_errorbar(aes(xmin = conf.low, xmax = conf.high), width = 0, linewidth = 0.6,
+                 position = position_dodge(width = 0.5)) +
+  geom_point(size = 2.5, position = position_dodge(width = 0.5)) +
+  labs(title = "Weather effects by payment method",
+       x = "% change in daily ridership (95% CI)", y = NULL)
+
+payment_fx |>
+  filter(term != "Federal holiday") |>
+  transmute(payment_method, term, pct = round(estimate, 1)) |>
+  pivot_wider(names_from = payment_method, values_from = pct) |>
+  kable(caption = "% change in ridership by payment method")
+```
+
+## Conclusions
+
+```{r key-numbers}
+payment_fx |>
+  filter(term != "Federal holiday") |>
+  transmute(payment_method, term, pct = round(estimate, 1)) |>
+  pivot_wider(names_from = payment_method, values_from = pct)
 
 ```
+
+After controlling for day of week, holidays and month, the estimated citywide changes relative to a dry, mild day are:
+
+- Rain (0.1–0.5 in): −2.0%
+
+- Heavy rain (0.5 in+): −3.9%
+
+- Snow (1 in+): −13.2%, based on only 12 days, so this estimate is imprecise
+
+- Hot (90°F+): −1.9%
+
+- Freezing (≤32°F): −1.2%
+
+Snow was by far the biggest factor. On days with at least an inch of snow, citywide ridership was down by about 13% (roughly three times the impact of heavy rain). Rain did have an impact too, with ridership down by about 2% on light rain days and about 4% on heavy rain days (both statistically significant). I'd have expected the impact of heat and cold to be greater than it actually was. Hot days were down by about 2% and freezing days by about 1% (neither of those were significant). For comparison, a federal holiday reduces ridership by about 42% so the calendar is still by far the most important factor.
+
+The boroughs didn't all respond the same. On heavy rain days Brooklyn had the biggest drop (5.2%) and Manhattan the smallest (3.2%), with Queens and the Bronx in between. Brooklyn also had the biggest drop for light rain and snow. My hunch is that a lot of the trips in Manhattan are work trips which are going to happen regardless of the weather. In the other boroughs you have more trips that you can just skip and more options to get around (buses, driving etc). The confidence intervals for the boroughs are quite wide so I wouldn't read too much into the gap.
+
+OMNY and MetroCard ridership reacted in pretty much the same way to rain and snow. Heavy rain reduced OMNY ridership by 3.9% and MetroCard by 3.4%; snow reduced them by 14.5% and 14.0% respectively. Temperature was the other way around. On hot days Metrocard ridership dropped by 3.1% compared to 1.2% for OMNY. On freezing days it was 2.4% versus 0.3%. That's the exact opposite of what I'd have expected given that I thought that the people who still have MetroCards would be the ones who would ride regardless of the cost. It may be that the people who still use the MetroCard are in fact different from the OMNY users (perhaps older, or travelling for different reasons) but I can't test that with this data.
+
+For planning purposes snow and heavy rain are the ones we'd want to adjust our forecasts for and the adjustment would probably be greater in Brooklyn than in Manhattan.
